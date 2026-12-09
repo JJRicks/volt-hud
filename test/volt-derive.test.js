@@ -155,3 +155,90 @@ test('timeline: a corrupt GoPro GPS row before Volt starts does not reach speed,
   assert.ok(Math.max.apply(null, spec.channels.vmax.keys.v) <= 27, 'running max ' + Math.max.apply(null, spec.channels.vmax.keys.v) + ' mph');
   assert.ok(Math.max.apply(null, spec.channels.trip.keys.v) < 0.25, 'trip ' + Math.max.apply(null, spec.channels.trip.keys.v) + ' mi');
 });
+
+// A patchy camera (shapes from the Dec 9 GoPro MAX, numbers made up here): 1 s payloads of 1-7 GPS
+// rows spread over the payload, about a third of them with none, and an 8 s stretch without a fix.
+// Clean speed (m/s): stopped, 0 -> 12 at 1.2 m/s^2, 12, a 4 m/s^2 stop, stopped, up to 8 m/s with
+// the outage (45-53 s), slowing to 0 by 70 s. Planted bad rows as in flakyGps, here among sparse rows.
+function sparseGps() {
+  const g = { t: [], lat: [], lon: [], alt: [], s2: [], s3: [], fix: [], dop: [], src: 'GPS5' };
+  const bad = new Set();
+  const row = (t, s2, alt, fix, isBad) => {
+    g.t.push(t); g.lat.push(0); g.lon.push(0); g.alt.push(alt); g.s2.push(s2); g.s3.push(Math.abs(s2)); g.fix.push(fix); g.dop.push(1.8);
+    if (isBad) bad.add(t);
+  };
+  const clean = (t) => (t < 10 ? 0 : t < 20 ? 1.2 * (t - 10) : t < 30 ? 12 : t < 33 ? 12 - 4 * (t - 30) : t < 38 ? 0 : t < 44 ? (8 * (t - 38)) / 6 : t < 60 ? 8 : Math.max(0, 8 - 0.8 * (t - 60)));
+  const counts = [3, 0, 5, 1, 0, 7, 2, 4, 0, 6, 1, 3, 0, 2, 5]; // rows per payload, repeating
+  for (let k = 0; k < 80; k++) {
+    const c = counts[k % counts.length];
+    for (let j = 0; j < c; j++) {
+      const t = Math.round((k + j / c) * 1000) / 1000;
+      if (t >= 45 && t < 53) row(t, 0, -900, 0, false); // no fix
+      else row(t, Math.max(0, clean(t) + 0.15 * Math.sin(7 * t)), 100 + 0.05 * t, 3, false);
+    }
+  }
+  row(5.05, 16, 100, 3, true); row(5.15, 16.2, 100, 3, true); // first rows after a lock: 58 km/h among 0
+  row(25.5, 15000.5, 150000.25, 3, true); // corrupt row, fix 3
+  row(26.4, 30, 101.3, 3, true); // in range, but 18 m/s off the rows around it
+  row(35.5, -1900000, -240000, 3, true);
+  row(49.0, 33, 170, 3, true); row(49.3, 36, 380, 3, true); row(49.6, 39, 590, 3, true); // false lock in the outage
+  const ix = g.t.map((t, i) => i).sort((a, b) => g.t[a] - g.t[b]);
+  for (const k of Object.keys(g)) if (Array.isArray(g[k])) g[k] = ix.map((i) => g[k][i]);
+  return { g, bad, clean };
+}
+
+test('GoPro GPS speed, sparse payloads: clean rows stay, planted bad rows still go', () => {
+  const { g, bad } = sparseGps();
+  const c = D.goproSpeedSamples(g);
+  const kept = new Set(c.t);
+  for (const t of bad) assert.ok(!kept.has(t), 'planted bad row at ' + t + ' s was kept');
+  const clean = g.t.filter((t, i) => g.fix[i] >= 2 && !bad.has(t));
+  assert.deepStrictEqual(clean.filter((t) => !kept.has(t)), [], 'clean rows dropped');
+  assert.ok(Math.max.apply(null, c.s) < 12.2);
+  // the dense rows of flakyGps are judged as before: all its planted rows still go
+  const f = flakyGps(), fk = new Set(D.goproSpeedSamples(f.g).t);
+  for (const t of f.bad) assert.ok(!fk.has(t), 'flakyGps bad row at ' + t + ' s was kept');
+});
+
+test('GoPro GPS speed track: sparse payloads and empty seconds are bridged, a real outage is not', () => {
+  const { g } = sparseGps();
+  const grid = Float64Array.from({ length: 800 }, (_, i) => i / 10);
+  const tr = D.goproSpeedTrack(D.goproSpeedSamples(g), grid);
+  const runs = nullRuns(S.round(tr, 2), 10);
+  assert.strictEqual(runs.length, 2, JSON.stringify(runs));
+  assert.ok(runs[0][0] >= 44 && runs[0][0] <= 45.5 && runs[0][1] >= 53 && runs[0][1] <= 54, 'outage ' + JSON.stringify(runs[0]));
+  assert.ok(runs[1][0] >= 78, 'after the last row ' + JSON.stringify(runs[1]));
+  // a hole of up to 3 s is bridged with a straight line, a longer one is not, and nothing is extrapolated
+  const a = Float64Array.from([NaN, 1, NaN, NaN, 4, NaN, NaN, NaN, NaN, 3, NaN]);
+  D.bridgeGaps(a, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 3);
+  assert.deepStrictEqual(Array.from(a).map((x) => (Number.isFinite(x) ? x : null)), [null, 1, 2, 3, 4, null, null, null, null, 3, null]);
+});
+
+test('timeline + HUD: patchy GoPro GPS and 1 Hz scooter gaps never blink "[no data]"', () => {
+  const { g, clean } = sparseGps();
+  const gopro = { durationS: 100, fps: 29.97, device: 'x', chapters: [{ file: 'GS010001.360', offsetS: 0, durationS: 100 }], gps: g };
+  // scooter about 1 Hz (1.08 s) from 75 s of video, with two 2.1 s gaps; phone GPS reads 2 m/s more
+  const sp = { t: [], v: [], cmd: [] };
+  let m = 1e6;
+  for (let k = 0; k < 15; k++) { sp.t.push(m); sp.v.push(18); sp.cmd.push('146'); m += k === 4 || k === 9 ? 2112 : 1078; }
+  const pg = { t: [], speed: [], speedAcc: [], alt: [], vAcc: [] };
+  for (let k = 0; k <= 15; k++) { pg.t.push(1e6 + k * 1000); pg.speed.push(18 / 3.6 + 2); pg.speedAcc.push(0.5); pg.alt.push(100); pg.vAcc.push(3); }
+  const stop = sp.t[sp.t.length - 1];
+  const volt = { files: {}, start: { mono: 1e6, direction: 'POSITIVE_IS_DRAW' }, stop: { mono: stop }, scooter: { series: { speed_kmh: sp }, directions: [[1e6, 'POSITIVE_IS_DRAW']] }, power: { t: [], w: [], dir: [] }, phone: { gps: pg }, clock: { utc0: 1.79e12, mono0: 1e6, slope: 1 } };
+  const sync = { monoRefMs: 1e6, videoAtRefS: 75, slope: 1, stats: {}, notes: [], coarse: {} };
+  const tl = buildTimeline(gopro, volt, sync, { rateHz: 10 });
+  const kmh = tl.channels.speedKmh, src = tl.channels.speedSrc;
+  // no data only for the GPS outage and after the ride (the GoPro's rows end at 78 s, the ride at 92 s)
+  assert.strictEqual(tl.gaps.speedKmh.length, 2, JSON.stringify(tl.gaps.speedKmh));
+  assert.ok(tl.gaps.speedKmh[0][0] >= 44 && tl.gaps.speedKmh[0][1] <= 54, JSON.stringify(tl.gaps.speedKmh));
+  assert.ok(tl.gaps.speedKmh[1][0] >= 92, JSON.stringify(tl.gaps.speedKmh));
+  for (let i = 750; i < 750 + Math.floor((stop - 1e6) / 100); i++) assert.strictEqual(src[i], 'scooter', 'ride sample ' + i + ' ' + src[i]);
+  for (let i = 0; i < 750; i++) if (kmh[i] != null) assert.ok(Math.abs(kmh[i] / 3.6 - clean(i / 10)) < 2.5, 'GoPro speed at ' + i / 10 + ' s: ' + kmh[i]);
+  // HUD: "[no data]" for the outage and after the ride, nowhere else; every state of the speed
+  // readout lasts at least 1 s
+  const spec = require('../core/hud/spec').buildHudSpec(tl, { units: 'metric' });
+  const ok = spec.channels.spd.ok;
+  assert.deepStrictEqual(ok.v, [1, 0, 1, 0], JSON.stringify(ok));
+  for (let k = 1; k < ok.t.length; k++) assert.ok(ok.t[k] - ok.t[k - 1] >= 1, 'state at ' + ok.t[k - 1] + ' s lasts ' + (ok.t[k] - ok.t[k - 1]) + ' s');
+  assert.ok(Math.max.apply(null, spec.channels.vmax.keys.v) <= 44, 'running max ' + Math.max.apply(null, spec.channels.vmax.keys.v));
+});

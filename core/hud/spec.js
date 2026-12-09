@@ -8,6 +8,7 @@ const { TOKENS, hexToRgb, accentRamp, normalizeStyle } = require('./style');
 const { layoutWidgets } = require('./layout');
 
 const KMH_TO_MPH = 0.621371192;
+const NODATA_MIN_S = 1; // shortest data or "[no data]" state a widget shows (s)
 const FONTS = { regular: 'SairaHUD-Regular', medium: 'SairaHUD-Medium', semibold: 'SairaHUD-SemiBold', bold: 'SairaHUD-Bold' };
 
 // Minutes east of UTC for an IANA zone at a moment; falls back to this machine's zone.
@@ -82,13 +83,16 @@ function buildHudSpec(tl, styleIn, opts) {
   const kSpeed = imperial ? KMH_TO_MPH : 1;
   const warnings = [];
   const nul = () => new Array(n).fill(null);
-  const get = (k) => (Array.isArray(ch[k]) && ch[k].length === n ? ch[k] : nul());
+  const raw = (k) => (Array.isArray(ch[k]) && ch[k].length === n ? ch[k] : nul());
+  // What the widgets show: "[no data]" never blinks (B.steady: every state lasts at least 1 s).
+  const get = (k) => (k === 'utcMs' ? raw(k) : B.steady(raw(k), rate, NODATA_MIN_S));
 
   // ---- channels (display units where the expression only formats) ----
   // A stopped scooter reads exactly 0 (see B.stoppedMask): zero the stopped samples before the
   // 0.5 s average, then again after it so the average can't smear moving samples back in.
-  const stopped = B.stoppedMask(get('speedKmh'), rate, get('speedSrc'));
-  const speedDisp = B.mapN(get('speedKmh'), (x, i) => (stopped[i] ? 0 : x * kSpeed));
+  const kmh = get('speedKmh');
+  const stopped = B.stoppedMask(kmh, rate, get('speedSrc'));
+  const speedDisp = B.mapN(kmh, (x, i) => (stopped[i] ? 0 : x * kSpeed));
   const spd = B.mapN(B.maN(speedDisp, Math.round(0.25 * rate)), (x, i) => (stopped[i] ? 0 : x)); // 0.5 s centred
   const ring = B.springN(spd, 8, rate);
   const pw = get('powerW');
@@ -109,7 +113,6 @@ function buildHudSpec(tl, styleIn, opts) {
     clk = B.mapN(utc, (x) => (x + tzOff * 60000 - baseDayMs) / 1000);
   }
   // trip distance (cumulative), max speed so far
-  const kmh = get('speedKmh');
   const fs0 = firstValid(kmh);
   const trip = nul();
   let acc = 0;
@@ -136,17 +139,17 @@ function buildHudSpec(tl, styleIn, opts) {
   };
 
   // ---- optional coordinates / mini-map (privacy: only with the explicit opt-in) ----
-  const hasCoords = Array.isArray(ch.lat) && ch.lat.length === n && ch.lat.some(B.isNum);
+  const lat = get('lat'), lon = get('lon');
+  const hasCoords = lat.some(B.isNum) && lon.some(B.isNum);
   let mapPath = null;
   if ((style.widgets.coords || style.widgets.map) && !hasCoords) warnings.push('Coordinates are on, but the timeline has no lat/lon (rebuild it with coordinates enabled). Those widgets show [no data].');
   if (style.widgets.coords) {
-    C.lat = chan(hasCoords ? ch.lat : nul(), rate, { tol: 0.000002, digits: 6 });
-    C.lon = chan(hasCoords ? ch.lon : nul(), rate, { tol: 0.000002, digits: 6 });
+    C.lat = chan(lat, rate, { tol: 0.000002, digits: 6 });
+    C.lon = chan(lon, rate, { tol: 0.000002, digits: 6 });
   }
   if (style.widgets.map) {
     const mx = nul(), my = nul(), mp = nul();
     if (hasCoords) {
-      const lat = ch.lat, lon = ch.lon;
       const idx = []; for (let i = 0; i < n; i++) if (B.isNum(lat[i]) && B.isNum(lon[i])) idx.push(i);
       let la0 = 0; idx.forEach((i) => { la0 += lat[i]; }); la0 /= idx.length;
       const kx = 111320 * Math.cos((la0 * Math.PI) / 180), ky = 110540;

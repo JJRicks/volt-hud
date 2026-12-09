@@ -59,8 +59,10 @@ function runningMax(a, init) {
 // hovers at 0.02-0.2 mph and rounds to "0.1". A sample becomes stopped once the speed has stayed
 // under enterKmh for dwellS; it stays stopped until the speed reaches leaveKmh. GPS sources are
 // noisier when parked, so they get higher thresholds. Slow rolling above the band still shows.
+// Like "[no data]" (steady), a moving blip shorter than minS between two stopped stretches stays 0:
+// a parked GoPro's GPS speed wanders over the band now and then, and a 0.2 s "0.3" is a blink.
 function stoppedMask(kmh, rate, src, o) {
-  o = Object.assign({ enterKmh: 0.4, leaveKmh: 0.6, gpsEnterKmh: 1.2, gpsLeaveKmh: 1.8, dwellS: 0.5 }, o);
+  o = Object.assign({ enterKmh: 0.4, leaveKmh: 0.6, gpsEnterKmh: 1.2, gpsLeaveKmh: 1.8, dwellS: 0.5, minS: 1 }, o);
   const n = kmh.length, mask = new Array(n).fill(false);
   const dwell = Math.max(1, Math.round(o.dwellS * rate));
   let stopped = false, run = 0;
@@ -75,7 +77,38 @@ function stoppedMask(kmh, rate, src, o) {
       if (run >= dwell) { stopped = true; for (let k = i - run + 1; k <= i; k++) mask[k] = true; }
     } else run = 0;
   }
+  const m = Math.round(o.minS * rate);
+  for (let i = 0; i < n;) {
+    let e = i;
+    while (e < n && isNum(kmh[e]) && !mask[e]) e++;
+    if (e > i && e - i < m && i > 0 && mask[i - 1] && e < n && mask[e]) for (let k = i; k < e; k++) mask[k] = true;
+    i = Math.max(e, i + 1);
+  }
   return mask;
+}
+
+// "[no data]" with hysteresis, for display: every state, data or "[no data]", lasts at least minS
+// (10 Hz timeline: a 0.1 s gap or a 0.3 s burst of data must not blink). First a run of nulls shorter
+// than minS is filled with the last value (at the very start, the first one); then a run of values
+// shorter than minS reads as no data. Works on numbers and on flags (powerDir, speedSrc).
+function steady(a, rate, minS) {
+  const n = a.length, out = Array.from(a);
+  const m = Math.max(1, Math.round(minS * rate));
+  const has = (x) => x !== null && x !== undefined && !(typeof x === 'number' && !Number.isFinite(x));
+  for (const pass of [0, 1]) {
+    let i = 0;
+    while (i < n) {
+      const v = has(out[i]);
+      let e = i;
+      while (e < n && has(out[e]) === v) e++;
+      if (e - i < m && (i > 0 || e < n)) {
+        if (pass === 0 && !v) { const fill = i > 0 ? out[i - 1] : out[e]; for (let k = i; k < e; k++) out[k] = fill; }
+        if (pass === 1 && v) for (let k = i; k < e; k++) out[k] = null;
+      }
+      i = e;
+    }
+  }
+  return out;
 }
 
 // Fewest keys so that linear interpolation stays within tol of every valid sample.
@@ -162,4 +195,4 @@ function simplify(pts, tol) {
   return pts.filter((_, i) => keep[i]);
 }
 
-module.exports = { isNum, mapN, maN, easeN, springN, runningMax, stoppedMask, decimate, steps, okKeys, roundKeys, simplify };
+module.exports = { isNum, mapN, maN, easeN, springN, runningMax, stoppedMask, steady, decimate, steps, okKeys, roundKeys, simplify };

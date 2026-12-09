@@ -92,6 +92,44 @@ test('stopped scooter: reads exactly 0 with no flicker, real low speeds still sh
   }
 });
 
+test('"[no data]" hysteresis: short gaps are held, short bursts stay no data, every state lasts 1 s', () => {
+  const _ = null;
+  // 10 Hz, 1 s minimum: a 0.3 s gap is held at the last value; a 0.4 s burst between long gaps is hidden
+  const a = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, _, _, _, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, _, _, _, _, _, _, _, _, _, _, _, _, 9, 9, 9, 9, _, _, _, _, _, _, _, _, _, _, _, _, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4];
+  const b = B.steady(a, 10, 1);
+  assert.deepStrictEqual(b.slice(10, 15), [2, 2, 2, 2, 3]);
+  assert.ok(b.slice(24, 52).every((x) => x === null), 'burst hidden: ' + JSON.stringify(b.slice(24, 52)));
+  assert.deepStrictEqual(b.slice(52), a.slice(52));
+  // a short gap at the very start takes the first value; flags (powerDir, speedSrc) work the same way
+  assert.deepStrictEqual(B.steady([_, _, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5], 10, 1).slice(0, 3), [5, 5, 5]);
+  assert.deepStrictEqual(B.steady([0, 0, 0, 0, 0, _, 0, 0, 0, 0, 0, -1, -1], 10, 1)[5], 0);
+  assert.deepStrictEqual(B.steady(['scooter', _, 'scooter'].concat(new Array(10).fill('scooter')), 10, 1)[1], 'scooter');
+  // all data or all null stays as it is; NaN counts as null
+  assert.deepStrictEqual(B.steady([1, 2], 10, 1), [1, 2]);
+  assert.deepStrictEqual(B.steady([_, NaN], 10, 1), [_, NaN]);
+  // the ok keys of a spec built from a flickering speed never flip within 1 s
+  const tl = synthTimeline({ minutes: 1 });
+  const n = tl.samples;
+  tl.channels.speedKmh = Array.from({ length: n }, (x, i) => (i % 30 < 22 ? 20 : null)); // 2.2 s data, 0.8 s gap
+  tl.channels.speedSrc = tl.channels.speedKmh.map((x) => (x == null ? null : 'gopro-gps'));
+  const ok = buildHudSpec(tl, {}).channels.spd.ok;
+  assert.strictEqual(ok, null, 'a 0.8 s gap every 3 s never shows "[no data]": ' + JSON.stringify(ok && ok.t.slice(0, 6)));
+  tl.channels.speedKmh = Array.from({ length: n }, (x, i) => (i % 50 < 4 ? 20 : null)); // 0.4 s bursts in no data
+  tl.channels.speedSrc = tl.channels.speedKmh.map((x) => (x == null ? null : 'gopro-gps'));
+  const ok2 = buildHudSpec(tl, {}).channels.spd.ok;
+  assert.deepStrictEqual(ok2.v, [0], 'bursts of 0.4 s stay "[no data]": ' + JSON.stringify(ok2));
+});
+
+test('stopped mask: a moving blip under 1 s between stops stays 0; a real roll still shows', () => {
+  const kmh = new Array(80).fill(0.5);
+  for (let i = 30; i < 33; i++) kmh[i] = 2.5; // 0.3 s over the GPS band
+  for (let i = 50; i < 65; i++) kmh[i] = 2.5; // 1.5 s roll
+  const m = B.stoppedMask(kmh, 10, new Array(80).fill('gopro-gps'));
+  assert.ok(m.slice(5, 50).every(Boolean), 'blip at 3.0 s stays stopped');
+  assert.ok(m.slice(50, 65).every((x) => !x), 'the 1.5 s roll shows');
+  assert.ok(B.stoppedMask(kmh, 10, new Array(80).fill('gopro-gps'), { minS: 0 }).slice(30, 33).every((x) => !x), 'minS 0: old behaviour');
+});
+
 test('time zone offsets', () => {
   assert.strictEqual(tzOffsetMin('America/Boise', Date.UTC(2026, 10, 7, 0, 36)), -420);
   assert.strictEqual(tzOffsetMin('America/Boise', Date.UTC(2026, 6, 7, 0, 36)), -360);

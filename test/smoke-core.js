@@ -64,5 +64,13 @@ const { makeRide, gpmfPayload, makeMp4 } = require('../tools/fixtures/synth');
   for (let i = 0; i < 40; i++) { gg.t.push(i / 10); gg.s2.push(i === 20 ? 15000.5 : 2); gg.alt.push(i === 20 ? 150000.25 : 100); gg.fix.push(3); }
   const gs = core.derive.goproSpeedSamples(gg);
   assert.ok(gs.t.length === 39 && Math.max.apply(null, gs.s) === 2);
+  // Sparse payloads (1-3 rows a second, every third second none) are bridged; the HUD never blinks.
+  const sg = { t: [], s2: [], alt: [], fix: [] };
+  for (let k = 0; k < 30; k++) for (let j = 0; j < [2, 0, 3, 1][k % 4]; j++) { sg.t.push(k + j / 3); sg.s2.push(5); sg.alt.push(100); sg.fix.push(3); }
+  const sr = core.derive.goproSpeedSamples(sg);
+  assert.ok(sr.t.length >= sg.t.length - 1, sr.t.length + ' of ' + sg.t.length); // the very first row has too few others
+  const grid = []; for (let i = 0; i <= 288; i++) grid.push(i / 10); // the last row is at 28.33 s
+  assert.ok(Array.from(core.derive.goproSpeedTrack(sr, grid)).every((x) => x === 5));
+  assert.deepStrictEqual(require('../core/hud/bake').steady([1, null, 1, 1, 1, 1, 1, 1, 1, 1, 1], 10, 1)[1], 1);
   console.log('core smoke OK on Node ' + process.version + ': sync error ' + ((s.rideStartVideoS - 10) * 1000).toFixed(1) + ' ms, ' + s.method);
 })().catch((e) => { console.error(e); process.exit(1); });
