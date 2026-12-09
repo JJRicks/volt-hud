@@ -7,10 +7,39 @@ const S = require('../util/signal');
 
 const G = 9.80665;
 
+// GoPro GPS 2D speed rows the HUD can use (docs/derivations.md), as {t (video s), s (m/s)}:
+// 1. a 2D/3D fix, a speed of 0..40 m/s and an altitude of -500..9000 m. A corrupt GPS row shows
+//    in one or the other: a GoPro MAX wrote 15,466 m/s at 148 km up with fix 3 and DOP 1.8;
+// 2. at least 4 such rows within +-1 s, so it can be checked: the same camera's three rows of a
+//    half-second lock read 118 to 161 km/h while its altitude climbed 500 m;
+// 3. no spike: within 4 m/s (or 5 robust sigmas, if more) of the median of those rows. The
+//    first two rows after that camera's lock came back read 59 km/h among rows of 4 km/h.
+const GOPRO_MAX_MPS = 40;
+function goproSpeedSamples(g) {
+  const t = [], s = [];
+  if (!g || !g.t) return { t, s };
+  for (let i = 0; i < g.t.length; i++) {
+    const v = g.s2[i], alt = g.alt ? g.alt[i] : 0;
+    if (g.fix[i] >= 2 && v >= 0 && v <= GOPRO_MAX_MPS && alt >= -500 && alt <= 9000) { t.push(g.t[i]); s.push(v); }
+  }
+  const keep = [];
+  let lo = 0, hi = 0;
+  for (let i = 0; i < t.length; i++) {
+    while (t[lo] < t[i] - 1) lo++;
+    while (hi < t.length && t[hi] <= t[i] + 1) hi++;
+    if (hi - lo < 4) continue;
+    const w = s.slice(lo, hi);
+    const med = S.median(w);
+    const mad = S.median(w.map((x) => Math.abs(x - med)));
+    if (Math.abs(s[i] - med) <= Math.max(4, 5 * 1.4826 * mad)) keep.push(i);
+  }
+  return { t: keep.map((i) => t[i]), s: keep.map((i) => s[i]) };
+}
+
 // Fused speed (m/s) with a per-sample source flag.
 // 1. scooter dash speed (km/h at sensor update times), local-linear smoothed
 //    over +-1.5 s, valid while the newest update is <= 2.5 s old;
-// 2. GoPro GPS 2D speed (fix >= 2), smoothed +-0.5 s;
+// 2. GoPro GPS 2D speed (usable rows, goproSpeedSamples), smoothed +-0.5 s;
 // 3. phone GPS speed (speed accuracy <= 1.5 m/s), interpolated across <= 2.5 s.
 function fusedSpeed(volt, monoGrid, goproGps, videoGrid) {
   const n = monoGrid.length;
@@ -27,8 +56,7 @@ function fusedSpeed(volt, monoGrid, goproGps, videoGrid) {
     }
   }
   if (goproGps && videoGrid) {
-    const t = [], s = [];
-    for (let i = 0; i < goproGps.t.length; i++) if (goproGps.fix[i] >= 2) { t.push(goproGps.t[i]); s.push(goproGps.s2[i]); }
+    const { t, s } = goproSpeedSamples(goproGps);
     if (t.length > 10) {
       const sm = S.localLinear(t, s, videoGrid, 0.5, 3).val;
       for (let i = 0; i < n; i++) if (src[i] === null && Number.isFinite(sm[i])) { v[i] = Math.max(0, sm[i]); src[i] = 'gopro-gps'; }
@@ -172,4 +200,4 @@ function gForces(speedMps, monoGrid, rateHz, motion) {
   return { lon, lat, tot, jerk };
 }
 
-module.exports = { fusedSpeed, powerBattery, vertical, pressureAltitude, yawRate, gForces, G };
+module.exports = { fusedSpeed, goproSpeedSamples, powerBattery, vertical, pressureAltitude, yawRate, gForces, G };

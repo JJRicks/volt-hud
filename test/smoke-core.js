@@ -49,5 +49,20 @@ const { makeRide, gpmfPayload, makeMp4 } = require('../tools/fixtures/synth');
   assert.deepStrictEqual(ev.motion, old.motion);
   assert.deepStrictEqual(ev.clock, old.clock);
   assert.deepStrictEqual(core.pipeline.expandVolt([evFile]).inputs, [evFile]);
+  // Read by column name: an Everything file with its phone and motion columns reordered reads the same.
+  const evDoc = JSON.parse(fs.readFileSync(evFile, 'utf8'));
+  for (const t of [evDoc.phone.motion].concat(Object.keys(evDoc.phone.journal.events).map((k) => evDoc.phone.journal.events[k]))) {
+    const at = t.columns.slice();
+    t.columns = at.slice().reverse();
+    t.rows = t.rows.map((r) => t.columns.map((k) => r[at.indexOf(k)]));
+  }
+  const moved = core.volt.readEverything(evDoc, 'moved.json');
+  assert.deepStrictEqual(moved.phone, ev.phone);
+  assert.deepStrictEqual(moved.motion, ev.motion);
+  // GoPro GPS speed leaves out a corrupt row (fix 3, 15,000 m/s at 150 km up).
+  const gg = { t: [], s2: [], alt: [], fix: [] };
+  for (let i = 0; i < 40; i++) { gg.t.push(i / 10); gg.s2.push(i === 20 ? 15000.5 : 2); gg.alt.push(i === 20 ? 150000.25 : 100); gg.fix.push(3); }
+  const gs = core.derive.goproSpeedSamples(gg);
+  assert.ok(gs.t.length === 39 && Math.max.apply(null, gs.s) === 2);
   console.log('core smoke OK on Node ' + process.version + ': sync error ' + ((s.rideStartVideoS - 10) * 1000).toFixed(1) + ' ms, ' + s.method);
 })().catch((e) => { console.error(e); process.exit(1); });

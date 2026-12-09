@@ -342,20 +342,44 @@ function everythingScooter(sc) {
   return scooterDone(acc);
 }
 
+// Every table is read by its column names, never by position, so a column Volt adds later (or
+// moves) changes nothing. Per phone event: [wall clock, monotonic time, the values phoneRow takes].
+const PHONE_COLUMNS = {
+  GPS: ['fix_time_utc_ms', 'fix_monotonic_ms', ['latitude', 'longitude', 'accuracy_m', 'speed_mps', 'speed_accuracy_mps', 'altitude_m', 'vertical_accuracy_m']],
+  PRESSURE: ['wall_ms', 'sensor_monotonic_ms', ['pressure_hpa']],
+  TELEMETRY: ['wall_ms', 'monotonic_ms', ['speed_kmh', 'power_w', 'battery_percent']],
+};
+const MOTION_COLUMNS = ['monotonic_ms', 'raw_x_mps2', 'raw_y_mps2', 'raw_z_mps2', 'linear_x_mps2', 'linear_y_mps2', 'linear_z_mps2',
+  'earth_east_mps2', 'earth_north_mps2', 'earth_up_mps2', 'rotation_x', 'rotation_y', 'rotation_z', 'rotation_w'];
+// Column index, or -1 when an optional column is missing (its values read as empty).
+function opt(tab, name) { return name in tab.col ? tab.col[name] : -1; }
+function pick(row, c) { return c < 0 ? null : row[c]; }
+
 function everythingPhone(journal) {
   const p = phoneAcc();
   const all = [];
   const evs = (journal && journal.events) || {};
   for (const event of Object.keys(evs)) {
-    const tab = table(evs[event], 'phone.journal.events.' + event);
-    need(tab, 'line', 'phone.journal.events.' + event);
-    // Columns after "line" are the phone journal's own, in file order (GPS: fix UTC, fix monotonic, a..g).
-    for (const row of tab.rows) all.push({ event, row });
+    const what = 'phone.journal.events.' + event;
+    const tab = table(evs[event], what);
+    const known = PHONE_COLUMNS[event];
+    const cLine = need(tab, 'line', what);
+    // A known event needs its two times; an event this HUD does not know only marks the wall clock.
+    const cWall = known ? need(tab, known[0], what) : opt(tab, 'wall_ms');
+    const cMono = known ? need(tab, known[1], what) : opt(tab, 'monotonic_ms');
+    const cVals = known ? known[2].map((k) => opt(tab, k)) : [];
+    for (const row of tab.rows) all.push({ event, line: row[cLine], wall: pick(row, cWall), mono: pick(row, cMono), vals: cVals.map((c) => pick(row, c)) });
   }
   // Back into file order: rows of all events interleave by line number.
-  all.sort((x, y) => x.row[0] - y.row[0]);
-  for (const { event, row } of all) phoneRow(p, event, row[1], row[2], row.slice(3));
+  all.sort((x, y) => x.line - y.line);
+  for (const r of all) phoneRow(p, r.event, r.wall, r.mono, r.vals);
   return p;
+}
+
+function everythingMotion(t) {
+  const tab = table(t, 'phone.motion');
+  const c = MOTION_COLUMNS.map((k, i) => (i === 0 ? need(tab, k, 'phone.motion') : opt(tab, k)));
+  return motionFromRows(tab.rows.map((row) => c.map((j) => pick(row, j))));
 }
 
 function readEverything(doc, fileName) {
@@ -374,7 +398,7 @@ function readEverything(doc, fileName) {
   }
   const ph = doc.phone;
   if (ph && ph.journal) out.phone = everythingPhone(ph.journal);
-  if (ph && ph.motion) out.motion = motionFromRows(table(ph.motion, 'phone.motion').rows);
+  if (ph && ph.motion) out.motion = everythingMotion(ph.motion);
   out.route = ph && ph.track ? routeFromCombined({ phone: ph.track }) : null;
   return finish(out);
 }

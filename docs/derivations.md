@@ -6,7 +6,7 @@ How `core/derive/derive.js` and `core/timeline.js` turn raw samples into the HUD
 
 | Channel | Source and method | Valid when |
 |---|---|---|
-| `speedKmh`, `speedSrc` | 1. **Scooter dash** `speed_kmh` at `sensor_updated_monotonic_ms`, local linear ±1.5 s. 2. **GoPro GPS** 2D speed (fix ≥ 2), local linear ±0.5 s. 3. **Phone GPS** speed (speed accuracy ≤ 1.5 m/s), linear interpolation. `speedSrc` names the source per sample | Scooter: newest update ≤ 2.5 s old. Phone GPS: neighbouring fixes ≤ 2.5 s apart. Volt sources only inside START–STOP; GoPro GPS across the whole clip |
+| `speedKmh`, `speedSrc` | 1. **Scooter dash** `speed_kmh` at `sensor_updated_monotonic_ms`, local linear ±1.5 s. 2. **GoPro GPS** 2D speed, local linear ±0.5 s, from usable rows only: a 2D/3D fix, 0–40 m/s and an altitude of −500 to 9000 m; at least 4 such rows within ±1 s; and within 4 m/s (or 5 robust sigmas, if more) of their median (`goproSpeedSamples`). 3. **Phone GPS** speed (speed accuracy ≤ 1.5 m/s), linear interpolation. `speedSrc` names the source per sample | Scooter: newest update ≤ 2.5 s old. Phone GPS: neighbouring fixes ≤ 2.5 s apart. Volt sources only inside START–STOP; GoPro GPS across the whole clip |
 | `powerW`, `powerDir` | `voltage_v × current_a` from the same report (equal update time and source command), as the Volt ride graphs do. Signed by the ride's current direction, with `DIRECTION` events applied: + draw, − regen. Under `UNCONFIRMED` the value is the magnitude and `powerDir` is 0 (draw it grey). Linear interpolation between reports | Reports ≤ 2.5 s apart |
 | `batteryPct` | `battery_percent`, step-hold | ≤ 60 s since the last update |
 | `altM`, `vertMps` | Candidates: raw phone pressure → ISA altitude, local linear ±8 s; the route's barometric relative altitude, ±8 s; phone GPS altitude (vertical accuracy ≤ 20 m), ±5 s. Barometric spikes more than 2 m off the line through both neighbours are dropped. **The candidate with the least rough 1 Hz vertical rate wins** (standard deviation of successive differences, listed in `stats.altitudeRoughness`) | Inside the source's time span |
@@ -17,6 +17,8 @@ How `core/derive/derive.js` and `core/timeline.js` turn raw samples into the HUD
 | `jerk` | Magnitude of d/dt of the (gLon, gLat) vector in m/s², local linear ±0.5 s, giving m/s³ | Speed valid |
 | `utcMs` | Volt mono → UTC through the phone's GNSS clock fit | Always (an extrapolation outside the ride) |
 | `lat`, `lon` | Route points, interpolated. **Only with `--coords`** (off by default) | Inside the ride |
+
+**Real-sample note (2026-12-09):** a GoPro MAX with a flaky GPS wrote corrupt rows that still said fix 3, DOP 1.8 (one read 15,466 m/s at 148 km up, another −1,897,005 m/s), a half-second false lock of three rows at 118–161 km/h while the altitude climbed 500 m, and first rows after a lock came back at 59 km/h among rows of 4 km/h. Before the Volt recording started the HUD showed those as 8,000+ mph, and the trip line's distance and max took them in. The usable-row rules above leave all of them out; the HUD speed lost only about 1.7 s of plausible GPS speed, in short sparse runs, over the 482 s clip.
 
 **Real-sample note (2026-11-06):** in the pocket at speed, the raw barometer was very noisy (±10–20 m between 1 Hz samples, likely wind pressure). The phone GPS altitude was the smoothest source, so the roughness rule picked it.
 

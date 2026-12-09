@@ -94,3 +94,64 @@ test('timeline spans the whole .360 with nulls outside the ride', () => {
   assert.deepStrictEqual(tl.gaps.powerW, [[0, 5], [15.1, 30]]);
   assert.ok(!('lat' in tl.channels), 'coordinates are off by default');
 });
+
+// A GoPro GPS track at 10 Hz (video s): stopped, 0 -> 12 m/s at 1.2 m/s^2, 12 m/s, a 4 m/s^2 stop
+// at 30 s, stopped; then the rows a flaky camera wrote (shapes from a real GoPro MAX, numbers made up
+// here): corrupt rows with fix 3, a half-second false lock and in-range spikes. bad[t] = planted.
+function flakyGps() {
+  const g = { t: [], lat: [], lon: [], alt: [], s2: [], s3: [], fix: [], dop: [], src: 'GPS5' };
+  const bad = new Set();
+  const row = (t, s2, alt, fix, isBad) => {
+    g.t.push(t); g.lat.push(0); g.lon.push(0); g.alt.push(alt); g.s2.push(s2); g.s3.push(Math.abs(s2)); g.fix.push(fix); g.dop.push(1.5);
+    if (isBad) bad.add(t);
+  };
+  for (let i = 0; i <= 600; i++) {
+    const t = Math.round(i) / 10;
+    const clean = t < 10 ? 0 : t < 20 ? 1.2 * (t - 10) : t < 30 ? 12 : t < 33 ? 12 - 4 * (t - 30) : 0;
+    const noisy = Math.max(0, clean + 0.1 * Math.sin(i));
+    if (t === 5 || t === 5.1) row(t, 16, 100, 3, true); // first rows after a lock: 58 km/h among 0
+    else if (t === 25) row(t, 30, 102.5, 3, true); // in range, but 18 m/s off its neighbours
+    else if (t === 40.5 || t === 40.8) row(t, 15000.5, 150000.25, 3, true); // corrupt row, fix 3
+    else if (t === 45) row(t, -1900000, -240000, 3, true);
+    else if (t >= 50 && t < 55) {
+      // lock lost; three rows of a false half-second lock in the middle, altitude climbing
+      if (t === 52 || t === 52.3 || t === 52.6) row(t, t === 52 ? 33 : t === 52.3 ? 36 : 39, 100 + (t - 51.9) * 700, 3, true);
+      else row(t, 0, -900, 0, false);
+    } else row(t, noisy, 100 + 0.1 * t, 3, false);
+  }
+  return { g, bad };
+}
+
+test('GoPro GPS speed: corrupt rows, a false lock and spikes are left out; every clean row stays', () => {
+  const { g, bad } = flakyGps();
+  const c = D.goproSpeedSamples(g);
+  const kept = new Set(c.t);
+  for (const t of bad) assert.ok(!kept.has(t), 'planted bad row at ' + t + ' s was kept');
+  const clean = g.t.filter((t, i) => g.fix[i] >= 2 && !bad.has(t));
+  assert.deepStrictEqual(clean.filter((t) => !kept.has(t)), [], 'clean rows dropped (speeding up, the peak and the hard stop all stay)');
+  assert.ok(Math.max.apply(null, c.s) < 12.2);
+  assert.deepStrictEqual(D.goproSpeedSamples(null), { t: [], s: [] });
+});
+
+test('timeline: a corrupt GoPro GPS row before Volt starts does not reach speed, trip, max or the ring', () => {
+  const { g } = flakyGps();
+  const gopro = { durationS: 70, fps: 29.97, device: 'x', chapters: [{ file: 'GS010001.360', offsetS: 0, durationS: 70 }], gps: g };
+  const sp = { t: [], v: [], cmd: [] };
+  for (let i = 0; i <= 10; i++) { sp.t.push(1e6 + i * 1000); sp.v.push(18); sp.cmd.push('146'); }
+  const volt = { files: {}, start: { mono: 1e6, direction: 'POSITIVE_IS_DRAW' }, stop: { mono: 1e6 + 10000 }, scooter: { series: { speed_kmh: sp }, directions: [[1e6, 'POSITIVE_IS_DRAW']] }, power: { t: [], w: [], dir: [] }, clock: { utc0: 1.79e12, mono0: 1e6, slope: 1 } };
+  // Volt starts at 60 s of video: before that, only the GoPro has a speed (and the HUD shows [no data] for the rest).
+  const sync = { monoRefMs: 1e6, videoAtRefS: 60, slope: 1, stats: {}, notes: [], coarse: {} };
+  const tl = buildTimeline(gopro, volt, sync, { rateHz: 10 });
+  const kmh = tl.channels.speedKmh;
+  const max = Math.max.apply(null, kmh.filter((x) => x != null));
+  assert.ok(max < 44, 'speed max ' + max + ' km/h');
+  assert.strictEqual(tl.channels.speedSrc[405], 'gopro-gps');
+  assert.ok(kmh[405] < 1, 'stopped at the corrupt row: ' + kmh[405]);
+  assert.strictEqual(tl.channels.speedSrc[650], 'scooter');
+  assert.strictEqual(tl.channels.powerW[405], null);
+  const spec = require('../core/hud/spec').buildHudSpec(tl, { units: 'imperial' });
+  const ring = spec.widgets.find((w) => w.id === 'speed').p.ringMax;
+  assert.strictEqual(ring, 30, 'ring scale ' + ring + ' mph');
+  assert.ok(Math.max.apply(null, spec.channels.vmax.keys.v) <= 27, 'running max ' + Math.max.apply(null, spec.channels.vmax.keys.v) + ' mph');
+  assert.ok(Math.max.apply(null, spec.channels.trip.keys.v) < 0.25, 'trip ' + Math.max.apply(null, spec.channels.trip.keys.v) + ' mi');
+});

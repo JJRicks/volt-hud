@@ -191,3 +191,75 @@ test('clock zone: the ride\'s recorded zone, an explicit override, the Mac for o
   assert.deepStrictEqual(H.resolveClockZone([null], 'Not/AZone'), { tz: mac, source: 'mac' });
   assert.deepStrictEqual(H.clockZoneOf({ tz: 'UTC' }), { tz: 'UTC', source: 'explicit' });
 });
+
+// The synthetic ride shaped like a Volt 2.0.8 file: the same tables and columns as 1.12.0 (Volt's
+// exporter has not changed since), app 2.0.8, and readings 2.0.8 records that the HUD does not
+// draw: the scooter's stored max speed (it reads 71.3 the whole ride), trip and warning counters,
+// and a raw reply with text only. Fake numbers; no owner data.
+function shaped208(doc) {
+  doc.app.version = '2.0.8';
+  const rd = doc.scooter.readings, c = {};
+  rd.columns.forEach((k, i) => { c[k] = i; });
+  const sp = rd.keys.speed_kmh;
+  const like = (row, numeric, text) => { const r = row.slice(); r[c.numeric] = numeric; r[c.text] = text; return r; };
+  rd.keys.maximum_speed_kmh = sp.map((r) => like(r, 71.3, ''));
+  rd.keys.trip_km = sp.map((r, i) => like(r, 1.9 + i / 100, ''));
+  rd.keys.warning_code = [like(sp[0], 0, '')];
+  rd.keys.response_72 = sp.map((r) => like(r, null, '72 00 0a 00 00 00'));
+}
+
+// Every table with its columns in another order and a column Volt might add later.
+function reshuffled(doc) {
+  const cols = (columns) => ['added_later'].concat(columns.slice().reverse());
+  const move = (columns, row) => { const at = {}; columns.forEach((k, i) => { at[k] = i; }); return cols(columns).map((k) => (k === 'added_later' ? 'x' : row[at[k]])); };
+  const tab = (t) => { if (t && Array.isArray(t.columns)) { t.rows = t.rows.map((r) => move(t.columns, r)); t.columns = cols(t.columns); } };
+  ['frames', 'events', 'directions'].forEach((k) => tab(doc.scooter[k]));
+  const rd = doc.scooter.readings;
+  for (const k in rd.keys) rd.keys[k] = rd.keys[k].map((r) => move(rd.columns, r));
+  rd.columns = cols(rd.columns);
+  for (const e in doc.phone.journal.events) tab(doc.phone.journal.events[e]);
+  tab(doc.phone.motion);
+  tab(doc.clock.anchors);
+}
+
+test('a Volt 2.0.8-shaped file reads like 1.12.0: same speed, power and timeline; new readings ignored by the HUD', () => {
+  const base = V.loadVolt(EVERYTHING);
+  const v208 = V.loadVolt(tmpCopy(shaped208).f);
+  assert.strictEqual(v208.appVersion, '2.0.8');
+  assert.deepStrictEqual(v208.scooter.series.maximum_speed_kmh.v.filter((x) => x !== 71.3), []);
+  assert.ok(!('response_72' in v208.scooter.series), 'a text-only reading has no series');
+  const added = /^\.scooter\.series\.(maximum_speed_kmh|trip_km|warning_code)$/;
+  assert.deepStrictEqual(diff(base, v208, '', [], (p) => p === '.appVersion' || added.test(p)), []);
+  const gopro = goproFor(base, 7.5);
+  const s = syncRide(gopro, base, { nudgeMs: 0, imu: true });
+  const ta = buildTimeline(gopro, base, s, { rateHz: 10 }), tb = buildTimeline(gopro, v208, s, { rateHz: 10 });
+  assert.deepStrictEqual(diff(ta, tb), []);
+  assert.ok(Math.max.apply(null, tb.channels.speedKmh.filter((x) => x != null)) < 40, 'the stored 71.3 km/h never becomes the speed');
+});
+
+test('every table is read by column name: reordered columns and an added column change nothing', () => {
+  const base = V.loadVolt(EVERYTHING);
+  const moved = V.loadVolt(tmpCopy((doc) => { shaped208(doc); reshuffled(doc); }).f);
+  const v208 = V.loadVolt(tmpCopy(shaped208).f);
+  assert.deepStrictEqual(diff(v208, moved), []);
+  assert.ok(moved.phone.gps.t.length > 50 && moved.motion.t.length > 1000 && base.motion.t.length === moved.motion.t.length);
+  // A phone event this HUD does not know is kept as an event; without time columns it is still no error.
+  const extra = V.loadVolt(tmpCopy((doc) => {
+    doc.phone.journal.events.BEACON = { columns: ['line', 'beacon_id', 'monotonic_ms', 'wall_ms'], rows: [[100000, 'b1', base.start.mono + 500, base.start.wall + 500]] };
+    doc.phone.journal.events.LATER = { columns: ['line', 'value'], rows: [[100001, 3]] };
+  }).f);
+  const ev = extra.phone.events.filter((e) => e.type === 'BEACON' || e.type === 'LATER');
+  assert.deepStrictEqual(ev.map((e) => [e.type, e.mono - base.start.mono]), [['BEACON', 500], ['LATER', NaN]]);
+  // A known event without its time column is refused with a message that names it.
+  assert.throws(() => V.loadVolt(tmpCopy((doc) => {
+    const g = doc.phone.journal.events.GPS, i = g.columns.indexOf('fix_monotonic_ms');
+    g.columns.splice(i, 1); g.rows.forEach((r) => r.splice(i, 1));
+  }).f), /phone\.journal\.events\.GPS has no "fix_monotonic_ms" column/);
+  // A missing value column reads as empty: no telemetry battery, the rest as before.
+  const noBat = V.loadVolt(tmpCopy((doc) => {
+    const t = doc.phone.journal.events.TELEMETRY, i = t.columns.indexOf('battery_percent');
+    t.columns.splice(i, 1); t.rows.forEach((r) => r.splice(i, 1));
+  }).f);
+  assert.ok(noBat.phone.telemetry.batteryPct.every(Number.isNaN));
+  assert.deepStrictEqual(noBat.phone.telemetry.speedKmh, base.phone.telemetry.speedKmh);
+});

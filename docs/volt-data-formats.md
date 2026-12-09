@@ -125,7 +125,7 @@ A **table** is `{"columns": [...], "rows": [[...], ...]}`, one value per column;
 
 ### How the HUD reads it (`core/parse/volt.js`)
 
-An input is an Everything file when its name ends in `-everything.json` or its `format` field (sniffed from the first 4 KB) is `volt-ride-everything`. It is the whole ride: the panel and the CLI take it on its own, and in a folder that also has the older files of the ride it wins. It is read into exactly the structures the older readers build, so sync, timeline and HUD code do not change:
+An input is an Everything file when its name ends in `-everything.json` or its `format` field (sniffed from the first 4 KB) is `volt-ride-everything`. It is the whole ride: the panel and the CLI take it on its own, and in a folder that also has the older files of the ride it wins. It is read into exactly the structures the older readers build, so sync, timeline and HUD code do not change. Since 0.1.10 every table is read by its column names, never by position: a column Volt adds or moves changes nothing, an optional value column that is missing reads as empty, a known event without its time column is refused with a message that names it, and a phone event the HUD does not know is kept as an event:
 
 | Internal | From |
 |---|---|
@@ -133,11 +133,13 @@ An input is an Everything file when its name ends in `-everything.json` or its `
 | `scooter.events`, `directions`, `start`, `stop`, `frames` | `scooter.events` rows, through the same code as the CSV journal's non-frame rows; `frames` = `scooter.frames.rows.length`. `start.profileId` is `null` |
 | `power` | `voltage_v × current_a` from those series, as before |
 | `phone.gps`, `pressure`, `telemetry`, `events`, `wallPairs` | `phone.journal.events` rows merged back into file order by `line`, through the same code as the Phone raw CSV |
-| `motion` | `phone.motion.rows` (same column order as the Motion CSV) |
+| `motion` | `phone.motion.rows`, by the Motion CSV's column names |
 | `route` | `phone.track.points`, as from the combined JSON (no `elevation_source`, which nothing downstream uses) |
 | `summary` | `scooter.summary` |
 | `clock` | The same fit: GNSS pairs from the GPS rows, wall pairs from the journals (the anchors are those same pairs) |
 | New: `timeZone`, `appVersion`, `format`, `withheldKeys` | The file's own fields. Since 0.1.2 `timeZone` (`timeZone.recorded`; `atExport` is ignored) sets the HUD clock's zone unless an explicit zone is given (README, "Clock time zone") |
+
+**Volt 2.0.8** (checked Dec 9 on the owner's ride and Volt `origin/main`): the export is unchanged since 1.12.0 (`RideExportEverything.java` last changed Nov 6), `formatVersion` 1, same tables and columns. 2.0.8's faster live readings are not in the ride recording: `speed_kmh` still updates about once a second (command 146), as in 2.0.7. `maximum_speed_kmh` is the scooter's stored maximum (71.3 on that ride, the whole ride), not the ride's speed; the HUD does not use it.
 
 **Equivalence** (`test/everything.test.js`): a synthetic ride written by Volt's own exporter both ways (`tools/fixtures/HudFixture.java` → `test/fixtures/everything/`) gives identical internal structures, sync and timelines. The owner's sample ride, re-exported offline by Volt's exporter, gave a byte-identical copy of the original older files and an Everything file whose sync and timeline match the older files' exactly (private outputs in `work/owner-data/hud-samples/out/everything-check/`, never committed).
 
